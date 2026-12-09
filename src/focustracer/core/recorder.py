@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import dis
 import html
 import json
 import linecache
@@ -41,11 +42,59 @@ def _apply_cdata(xml_str: str) -> str:
 
 
 @dataclass
+class _FrameRecord:
+    """Bookkeeping for one open (pushed) frame, parallel to ``_ThreadState.stack``."""
+
+    frame: Any
+    function: str
+    file: str
+    depth: int  # len(stack) after the push, i.e. the depth of this frame's line events
+    last_line: int
+    call_recorded: bool = False
+
+
+@dataclass
 class _ThreadState:
     thread_name: str
     stack: list[str] = field(default_factory=list)
     prev_locals: dict[str, dict[str, tuple[str, str]]] = field(default_factory=dict)
     active_frames: int = 0
+    frames: list[_FrameRecord] = field(default_factory=list)
+
+
+# Opcodes a frame is on when it leaves normally (``return`` / ``yield``;
+# YIELD_FROM is the 3.10 ``yield from``/``await`` suspension). A ``return`` trace
+# event fired on any other instruction (RAISE_VARARGS, RERAISE, a failing CALL,
+# ...) means the frame is being unwound by an exception.
+_NORMAL_EXIT_OPNAMES = frozenset(
+    {"RETURN_VALUE", "RETURN_CONST", "YIELD_VALUE", "YIELD_FROM"}
+)
+
+# Directory of the loaded ``focustracer`` package (``.../focustracer``), with a
+# trailing separator, normalised for prefix comparison.
+_PACKAGE_DIR_PREFIX = os.path.normcase(
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "")
+)
+
+
+def _is_focustracer_file(filename: str) -> bool:
+    try:
+        return os.path.normcase(os.path.abspath(filename)).startswith(_PACKAGE_DIR_PREFIX)
+    except Exception:
+        return False
+
+
+def _format_user_tb(tb) -> str:
+    """``traceback.format_tb(tb)`` without FocusTracer's own frames.
+
+    Used only for exception events synthesized at exit: when the recursion limit
+    is hit inside the trace function, the traceback also runs through
+    FocusTracer's frames (``_dispatch_trace``, ``_is_stdlib``, ...), which are
+    not part of the user's program.
+    """
+    entries = _traceback_module.extract_tb(tb)
+    kept = [entry for entry in entries if not _is_focustracer_file(entry.filename)]
+    return "".join(_traceback_module.StackSummary.from_list(kept).format())
 
 
 class TraceRecorder:
@@ -122,6 +171,10 @@ class TraceRecorder:
         self._self_file = os.path.abspath(__file__)
 
         self._loop_compact_threshold = 2
+        # Calls not recorded because the thread's recorded stack was already
+        # deeper than ``max_depth`` (reported once in ``stop``).
+        self.depth_limited_calls = 0
+        self._normal_exit_offsets: dict[Any, frozenset[int]] = {}
 
         self.output_file = output_file or self._default_output_path()
         self.metadata = {
@@ -394,7 +447,12 @@ class TraceRecorder:
 
         with self._lock:
             state = self._ensure_thread_state(thread_id, thread_name)
-            if len(state.stack) > self.max_depth:
+            if event == "call" and len(state.stack) > self.max_depth:
+                # Do not record (or locally trace) frames beyond the depth limit.
+                # Only calls are gated: frames already recorded keep their line/
+                # return/exception events, so the stack unwinds normally and the
+                # rest of the run is still recorded.
+                self.depth_limited_calls += 1
                 return None
 
             function_name = frame.f_code.co_name
@@ -419,6 +477,14 @@ class TraceRecorder:
                 current_locals = self._extract_locals(frame)
                 state.active_frames += 1
                 state.stack.append(function_name)
+                frame_record = _FrameRecord(
+                    frame=frame,
+                    function=function_name,
+                    file=filename,
+                    depth=len(state.stack),
+                    last_line=lineno,
+                )
+                state.frames.append(frame_record)
                 if event_matches:
                     event_data = {
                         "id": self._next_event_id(),
@@ -440,6 +506,8 @@ class TraceRecorder:
                 current_locals = self._extract_locals(frame)
                 delta = self._compute_delta(state.prev_locals, func_key, current_locals)
                 if event_matches:
+                    if state.frames:
+                        state.frames[-1].last_line = lineno
                     event_data = {
                         "id": self._next_event_id(),
                         "type": "line",
@@ -482,11 +550,15 @@ class TraceRecorder:
                         "depth": max(depth - 1, 0),
                         "return_value": self._format_value(arg),
                         "locals": current_locals,
+                        # Internal (not serialized): frame left by an exception.
+                        "_unwound": self._is_exception_unwind(frame),
                     }
                     if caller:
                         event_data["caller"] = caller
                 if state.stack:
                     state.stack.pop()
+                if state.frames:
+                    state.frames.pop()
                 state.active_frames = max(state.active_frames - 1, 0)
             elif event == "exception":
                 exc_type, exc_value, exc_tb = arg
@@ -516,6 +588,8 @@ class TraceRecorder:
 
             if event_data is not None:
                 self.events.append(event_data)
+                if event == "call":
+                    frame_record.call_recorded = True
 
             if state.active_frames == 0:
                 self._thread_states.pop(thread_id, None)
@@ -525,6 +599,106 @@ class TraceRecorder:
     def _next_event_id(self) -> int:
         self.event_id += 1
         return self.event_id
+
+    def _is_exception_unwind(self, frame) -> Optional[bool]:
+        """True if a ``return`` event fires because an exception unwinds ``frame``.
+
+        CPython sends ``return`` (with ``arg=None``) both for a normal return and
+        for a frame left by a propagating exception. A normal exit happens on a
+        return/yield instruction; anything else is an exception unwind. Returns
+        None if the instruction cannot be determined.
+        """
+        try:
+            code = frame.f_code
+            offsets = self._normal_exit_offsets.get(code)
+            if offsets is None:
+                offsets = frozenset(
+                    ins.offset
+                    for ins in dis.get_instructions(code)
+                    if ins.opname in _NORMAL_EXIT_OPNAMES
+                )
+                self._normal_exit_offsets[code] = offsets
+            if not offsets:
+                return None
+            return frame.f_lasti not in offsets
+        except Exception:
+            return None
+
+    def close_open_frames(self, exc_type, exc_value, exc_tb) -> int:
+        """Close the current thread's still-open recorded frames with ``exc_value``.
+
+        Used when recording stops because an exception ends the traced block
+        while recorded frames are still open — e.g. a ``RecursionError`` that
+        overflowed the trace function itself, after which CPython disables
+        tracing and no further exception/return events arrive. One
+        ``exception`` event is synthesized per open frame whose call was
+        recorded, innermost first, carrying the real exception. The line is
+        taken from the traceback entry of that frame, else the frame's last
+        recorded line. These events are synthesized at exit (not delivered by
+        the interpreter); their traceback text leaves out FocusTracer's own
+        frames. Returns the number of frames closed.
+        """
+        if exc_type is None:
+            return 0
+        thread_id = threading.get_ident()
+        with self._lock:
+            state = self._thread_states.get(thread_id)
+            if state is None or not state.frames:
+                return 0
+
+            tb_lines: dict[int, int] = {}
+            tb_entries: dict[int, Any] = {}
+            tb = exc_tb
+            while tb is not None:
+                key = id(tb.tb_frame)
+                tb_lines[key] = tb.tb_lineno
+                tb_entries.setdefault(key, tb)
+                tb = tb.tb_next
+
+            exc_name = getattr(exc_type, "__name__", str(exc_type))
+            exc_text = str(exc_value)
+            closed = 0
+            for position in range(len(state.frames) - 1, -1, -1):
+                record = state.frames[position]
+                if not record.call_recorded:
+                    continue
+                key = id(record.frame)
+                line = tb_lines.get(key, record.last_line)
+                entry = tb_entries.get(key)
+                try:
+                    tb_text = _format_user_tb(entry) if entry else ""
+                except Exception:
+                    tb_text = ""
+                event_data = {
+                    "id": self._next_event_id(),
+                    "type": "exception",
+                    "timestamp": time.time(),
+                    "thread_id": thread_id,
+                    "thread_name": state.thread_name,
+                    "file": record.file,
+                    "function": record.function,
+                    "line": line,
+                    "source": self._get_source_line(record.file, line),
+                    "depth": record.depth,
+                    "exception": {
+                        "type": exc_name,
+                        "value": exc_text,
+                        "traceback": tb_text,
+                    },
+                    # Same convention as recorded line/exception events: the
+                    # frame's own function name.
+                    "caller": record.function,
+                    # Internal (not serialized): ends the frame like a return would.
+                    "_closes_frame": True,
+                }
+                self.events.append(event_data)
+                closed += 1
+
+            state.frames.clear()
+            state.stack.clear()
+            state.active_frames = 0
+            self._thread_states.pop(thread_id, None)
+            return closed
 
     def start(self):
         if self.enabled:
@@ -543,6 +717,12 @@ class TraceRecorder:
         self.enabled = False
         self.end_time = time.time()
         self.metadata["end_time"] = datetime.now().astimezone().isoformat()
+        if self.depth_limited_calls > 0:
+            print(
+                f"[!] FocusTracer: {self.depth_limited_calls} call(s) deeper than "
+                f"max_depth={self.max_depth} were not recorded.",
+                file=sys.stderr,
+            )
 
     @contextmanager
     def activate_for_current_thread(self):
@@ -555,8 +735,12 @@ class TraceRecorder:
         self._forced_threads[thread_id] = self._forced_threads.get(thread_id, 0) + 1
         previous_trace = sys.gettrace()
         sys.settrace(self._dispatch_trace)
+        exc_info: Optional[tuple[Any, Any, Any]] = None
         try:
             yield self
+        except BaseException:
+            exc_info = sys.exc_info()
+            raise
         finally:
             remaining = self._forced_threads.get(thread_id, 1) - 1
             if remaining > 0:
@@ -566,6 +750,12 @@ class TraceRecorder:
             sys.settrace(previous_trace if previous_trace is not None else self._dispatch_trace)
             if started_here:
                 self.stop()
+                if exc_info is not None:
+                    # Same as TraceContext.__exit__: if the exception also cost
+                    # the trace (e.g. a RecursionError inside the trace
+                    # function), close the frames it left open.
+                    self.close_open_frames(*exc_info)
+                exc_info = None
 
     def _event_type_counts(self) -> dict[str, int]:
         counts: dict[str, int] = {}
@@ -648,10 +838,45 @@ class TraceRecorder:
         while index < len(events):
             event = events[index]
             if event["type"] == "call":
-                scope_events, end_idx = self._collect_scope_events(events, index)
+                scope_events, end_idx, own = self._collect_scope_events(events, index)
                 closing_event = events[end_idx] if end_idx < len(events) else None
                 start_ts: Optional[float] = event.get("timestamp")
                 end_ts: Optional[float] = None
+                next_index = end_idx + 1
+
+                # Did the frame end by an exception propagating out of it?
+                # A caught exception keeps its <event type="exception"> inside the
+                # scope and the scope still ends at its return event.
+                exception_info: Optional[dict[str, Any]] = None
+                return_value = None
+                if closing_event is not None and closing_event.get("_closes_frame"):
+                    # Frame closed at exit with the exception that ended recording.
+                    exception_info = closing_event.get("exception")
+                else:
+                    unwound = closing_event.get("_unwound") if closing_event else None
+                    if unwound is None:
+                        # No instruction info: the exception event is the frame's
+                        # last own event before it ends.
+                        unwound = own["last_pos"] is not None and own["last_pos"] == own["last_exc_pos"]
+                    elif unwound and own["last_exc_pos"] is None:
+                        # No exception was recorded in this frame; keep the
+                        # return as recorded rather than trust the opcode check.
+                        unwound = False
+                    if unwound:
+                        exc_pos = own["last_exc_pos"]
+                        if exc_pos is not None:
+                            exception_info = scope_events[exc_pos].get("exception")
+                            if exc_pos == own["last_pos"]:
+                                # The exception that ends the frame is carried by
+                                # the scope-level <exception> (as before).
+                                scope_events = scope_events[:exc_pos] + scope_events[exc_pos + 1:]
+                        if closing_event is not None:
+                            # Keep the previous layout: the return event of a
+                            # frame left by an exception follows its scope.
+                            next_index = end_idx
+                    elif closing_event is not None:
+                        return_value = closing_event.get("return_value")
+
                 scope_node = {
                     "type": "scope",
                     "function": event["function"],
@@ -660,8 +885,8 @@ class TraceRecorder:
                     "depth": event.get("depth", 0),
                     "arguments": event.get("arguments", {}),
                     "children": self._build_scope_tree(scope_events),
-                    "return_value": None,
-                    "exception": None,
+                    "return_value": return_value,
+                    "exception": exception_info,
                     # v2.2: function-level timing
                     "start_time": start_ts,
                     "end_time": None,
@@ -669,15 +894,11 @@ class TraceRecorder:
                 }
                 if closing_event is not None:
                     end_ts = closing_event.get("timestamp")
-                    if closing_event["type"] == "return":
-                        scope_node["return_value"] = closing_event.get("return_value")
-                    elif closing_event["type"] == "exception":
-                        scope_node["exception"] = closing_event.get("exception")
                 if start_ts is not None and end_ts is not None:
                     scope_node["end_time"] = end_ts
                     scope_node["duration"] = end_ts - start_ts
                 nodes.append(scope_node)
-                index = end_idx + 1
+                index = next_index
             else:
                 nodes.append({"type": "event", "data": event})
                 index += 1
@@ -685,10 +906,20 @@ class TraceRecorder:
 
     def _collect_scope_events(
         self, events: list[dict[str, Any]], call_index: int
-    ) -> tuple[list[dict[str, Any]], int]:
+    ) -> tuple[list[dict[str, Any]], int, dict[str, Optional[int]]]:
+        """Events inside the scope opened at ``call_index`` and the index of its end.
+
+        A scope ends at its own ``return`` event (or an exception event
+        synthesized at exit to close it). ``exception`` events never end a
+        scope: CPython also sends them for exceptions caught in the same frame.
+        Only call/return pairs of the same function change the nesting depth.
+        Also returns the positions (in the returned list) of this frame's own
+        last event and last exception event.
+        """
         start_event = events[call_index]
         depth = 0
         inner_events: list[dict[str, Any]] = []
+        own: dict[str, Optional[int]] = {"last_pos": None, "last_exc_pos": None}
         index = call_index + 1
         while index < len(events):
             event = events[index]
@@ -697,18 +928,20 @@ class TraceRecorder:
                 and event["file"] == start_event["file"]
                 and event["thread_id"] == start_event["thread_id"]
             )
+            closes = event["type"] == "return" or bool(event.get("_closes_frame"))
             if event["type"] == "call" and same_scope:
                 depth += 1
-                inner_events.append(event)
-            elif event["type"] in {"return", "exception"} and same_scope:
+            elif closes and same_scope:
                 if depth == 0:
-                    return inner_events, index
+                    return inner_events, index, own
                 depth -= 1
-                inner_events.append(event)
-            else:
-                inner_events.append(event)
+            elif same_scope and depth == 0:
+                own["last_pos"] = len(inner_events)
+                if event["type"] == "exception":
+                    own["last_exc_pos"] = len(inner_events)
+            inner_events.append(event)
             index += 1
-        return inner_events, index
+        return inner_events, index, own
 
     def _compact_loops(self, nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if len(nodes) < 2:
@@ -1110,6 +1343,8 @@ class TraceContext:
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
         self.recorder.stop()
+        if exc_type is not None:
+            self.recorder.close_open_frames(exc_type, exc_val, exc_tb)
         self.recorder.save()
         self.recorder.print_summary()
         return False
