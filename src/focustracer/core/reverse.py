@@ -67,6 +67,10 @@ class Reconstructor:
         self._frame_counter = 0
         self._exc_seq: Optional[int] = None
         self._exc_depth = -1
+        # Fallback (as in the slicer): an explicit <event type="exception">
+        # inside a scope, e.g. an exception caught in the same frame.
+        self._evt_exc_seq: Optional[int] = None
+        self._evt_exc_depth = -1
         self._walk(doc.nodes, None, "", "", 0)
 
     def _walk(
@@ -98,6 +102,15 @@ class Reconstructor:
                     self._walk(iteration.get("events", []), frame_id, ctx_func, ctx_file, depth)
             elif ntype == "event":
                 data = node["data"]
+                if data.get("event_type") == "exception":
+                    fid = frame_id if frame_id is not None else -1
+                    if depth >= self._evt_exc_depth:
+                        for m in reversed(self.moments):
+                            if m.frame_id == fid:
+                                self._evt_exc_seq = m.seq
+                                self._evt_exc_depth = depth
+                                break
+                    continue
                 if data.get("event_type") != "line":
                     continue
                 fid = frame_id if frame_id is not None else -1
@@ -127,9 +140,11 @@ class Reconstructor:
     # -- target selection --------------------------------------------------
 
     def exception_moment(self) -> Optional[Moment]:
-        if self._exc_seq is None:
-            return None
-        return self.moments[self._exc_seq]
+        if self._exc_seq is not None:
+            return self.moments[self._exc_seq]
+        if self._evt_exc_seq is not None:
+            return self.moments[self._evt_exc_seq]
+        return None
 
     def moment_at_event(self, event_id: int) -> Optional[Moment]:
         for m in self.moments:

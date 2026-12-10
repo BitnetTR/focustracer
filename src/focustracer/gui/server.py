@@ -28,7 +28,7 @@ from focustracer.core.recorder import TraceContext, TraceRecorder
 from focustracer.core.targeting import TargetManifest, build_code_inventory
 from focustracer.gui.settings import add_recent_project, load_settings, save_settings
 
-app = FastAPI(title="FocusTracer GUI", version="1.9.0")
+app = FastAPI(title="FocusTracer GUI", version="1.10.0")
 
 app.add_middleware(
     CORSMiddleware,

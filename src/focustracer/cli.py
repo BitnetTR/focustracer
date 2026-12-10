@@ -1114,11 +1114,36 @@ def _execute_trace_with_manifest(
     if attempted_patches:
         print(f"[*] Patched importable targets: {sorted(attempted_patches)}")
 
-    with TraceContext(recorder=recorder):
-        runpy.run_path(str(Path(args.target_script).resolve()), run_name="__main__")
+    try:
+        with TraceContext(recorder=recorder):
+            runpy.run_path(
+                str(Path(args.target_script).resolve()), run_name="__main__"
+            )
+    except (Exception, SystemExit):
+        # The target crashed or called sys.exit(). TraceContext has already
+        # saved the trace; still unpatch, validate and report it, then re-raise
+        # the original exception so the exit status and the traceback at the
+        # end of stderr stay exactly as the target produced them (the KIO2
+        # runner reads both).
+        patcher.unpatch_all()
+        if trace_path.exists():
+            try:
+                _validate_and_report_trace(args, trace_path, manifest_path)
+            except Exception as exc:  # never hide the target's own exception
+                print(f"[!] Post-run trace validation error: {exc}", file=sys.stderr)
+        raise
+    except BaseException:
+        # KeyboardInterrupt and friends: restore patched targets and propagate.
+        patcher.unpatch_all()
+        raise
 
     patcher.unpatch_all()
+    return _validate_and_report_trace(args, trace_path, manifest_path)
 
+
+def _validate_and_report_trace(
+    args: argparse.Namespace, trace_path: Path, manifest_path: Path
+) -> int:
     if not args.skip_validate:
         from focustracer.validate.validator import validate_xml_against_xsd
 
