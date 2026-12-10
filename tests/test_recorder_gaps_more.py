@@ -4,8 +4,8 @@ Cases the first set does not reach: an exception caught and replaced by another
 one, ``finally`` code run while unwinding, a generator that catches an exception
 between two ``yield``s, an exception raised beyond the depth limit and caught by
 a recorded frame, a RecursionError caught by the program, and the `focustracer
-run` path of a RecursionError (the way the KIO2 service records). One known gap
-is kept as a strict ``xfail``: it turns into a failure once fixed, as a reminder.
+run` path of a RecursionError (the way the KIO2 service records), and a
+recording nested deeper than the default recursion limit allows to write.
 """
 
 import os
@@ -376,10 +376,35 @@ def test_cli_caught_recursion_error(tmp_path):
         assert "[!] FocusTracer: tracing was turned off during the run" in proc.stderr
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "known gap: scopes are written to XML recursively; a recursion recorded "
-    "~500 frames deep (--max-depth raised) overflows the writer and the trace is lost"))
 def test_cli_deep_max_depth_still_writes_the_trace(tmp_path):
     proc, out = _run_cli(tmp_path, RECURSION, "--max-depth", "1000")
     assert out.exists() and out.stat().st_size > 0
     assert proc.stderr.strip().splitlines()[-1].startswith("RecursionError")
+
+
+def nest_loop(n):
+    for i in range(3):
+        if n and i == 0:
+            nest_loop(n - 1)
+    return n
+
+
+def test_deep_recording_is_written_in_full(tmp_path):
+    # Every level is scope > loop > iteration > scope: the writer needs about
+    # 4 frames per level, more than the default recursion limit allows here.
+    etree = pytest.importorskip("lxml.etree")
+    limit = sys.getrecursionlimit()
+    out = tmp_path / "deep.xml"
+    with TraceContext(output_file=str(out), schema_version="2.3", detail_level="minimal",
+                      max_depth=400, target_functions=["nest_loop"]):
+        nest_loop(250)
+    assert sys.getrecursionlimit() == limit
+    root = ET.parse(out).getroot()
+    assert len(_scopes(root, "nest_loop")) == 251
+    innermost = root.find("events" + "/scope/loop/iteration" * 250 + "/scope")
+    assert innermost is not None and innermost.findtext("return_value") == "0"
+    # validate_xml_against_xsd parses with libxml2's default depth limit (256
+    # levels); validate against the same XSD with that limit lifted.
+    xsd = etree.XMLSchema(etree.parse(str(SRC_DIR / "focustracer/schema/trace_schema_v2.3.xsd")))
+    doc = etree.parse(str(out), etree.XMLParser(huge_tree=True))
+    assert xsd.validate(doc), xsd.error_log

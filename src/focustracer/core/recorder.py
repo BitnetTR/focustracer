@@ -1347,15 +1347,29 @@ class TraceRecorder:
         return element
 
     def save_to_xml(self, pretty_print: bool = True) -> None:
-        root = self._build_xml_tree()
-        output_path = Path(self.output_file)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        xml_string = ET.tostring(root, encoding="unicode")
-        if pretty_print:
-            xml_string = minidom.parseString(xml_string).toprettyxml(indent="  ")
-            xml_string = _apply_cdata(xml_string)
-        else:
-            xml_string = '<?xml version="1.0" ?>\n' + xml_string
+        # Building the scope tree, converting it to elements and serializing it
+        # (ElementTree / minidom) all recurse once per nesting level, up to 4
+        # Python frames per scope (scope -> loop -> iteration -> scope). A deep
+        # recording (max_depth raised) would overflow the default recursion
+        # limit and lose the trace, so allow that much extra while converting.
+        # Every scope opens at a recorded call, so the call count bounds the nesting.
+        old_limit = sys.getrecursionlimit()
+        new_limit = old_limit + 4 * (self._event_type_counts().get("call", 0) + 2)
+        sys.setrecursionlimit(new_limit)
+        try:
+            root = self._build_xml_tree()
+            output_path = Path(self.output_file)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            xml_string = ET.tostring(root, encoding="unicode")
+            if pretty_print:
+                xml_string = minidom.parseString(xml_string).toprettyxml(indent="  ")
+                xml_string = _apply_cdata(xml_string)
+            else:
+                xml_string = '<?xml version="1.0" ?>\n' + xml_string
+        finally:
+            # Leave the limit alone if something else changed it meanwhile.
+            if sys.getrecursionlimit() == new_limit:
+                sys.setrecursionlimit(old_limit)
         output_path.write_text(xml_string, encoding="utf-8")
 
     def _build_json_events(self) -> list[dict[str, Any]]:
