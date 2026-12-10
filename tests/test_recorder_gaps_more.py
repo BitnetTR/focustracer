@@ -3,9 +3,9 @@
 Cases the first set does not reach: an exception caught and replaced by another
 one, ``finally`` code run while unwinding, a generator that catches an exception
 between two ``yield``s, an exception raised beyond the depth limit and caught by
-a recorded frame, and the `focustracer run` path of a RecursionError that ends
-the program (the way the KIO2 service records). Two known gaps are kept as
-strict ``xfail``: they turn into failures once fixed, as a reminder to update.
+a recorded frame, a RecursionError caught by the program, and the `focustracer
+run` path of a RecursionError (the way the KIO2 service records). One known gap
+is kept as a strict ``xfail``: it turns into a failure once fixed, as a reminder.
 """
 
 import os
@@ -175,19 +175,109 @@ def test_exception_raised_beyond_depth_limit_reaches_recorded_frames(tmp_path):
     assert recorder.depth_limited_calls == 21  # bottom(20) .. bottom(0)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "known gap: a RecursionError that overflows the trace function makes CPython "
-    "disable tracing; when the program catches it, the frames stay open and the "
-    "rest of the run is not recorded (close_open_frames only runs when the "
-    "exception leaves the traced block)"))
-def test_caught_recursion_error_keeps_recording(tmp_path):
-    root, _ = _record(tmp_path, caught_recursion_main,
-                      ["caught_recursion_main", "endless", "twice"])
-    assert _scopes(root, "caught_recursion_main")[0].findtext("return_value") == "42"
-    assert _scopes(root, "twice"), "call after the caught RecursionError was not recorded"
+# The RecursionError overflows the trace function itself and CPython turns
+# tracing off. Only 3.12+ has a hook (sys.monitoring EXCEPTION_HANDLED) to
+# re-arm it where the program catches the exception.
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="re-arming needs sys.monitoring")
+def test_caught_recursion_error_keeps_recording(tmp_path, capsys):
+    root, recorder = _record(tmp_path, caught_recursion_main,
+                             ["caught_recursion_main", "endless", "twice"])
+    main = _scopes(root, "caught_recursion_main")[0]
+    assert main.find("exception") is None
+    assert main.findtext("return_value") == "42"
+    assert [s.findtext("return_value") for s in _scopes(root, "twice")] == ["42"]
+    endless = _scopes(root, "endless")
+    assert len(endless) == 100
+    assert all(s.findtext("exception/type") == "RecursionError" for s in endless)
+    assert all(s.find("return_value") is None for s in endless)
+    # The lines after the except clause are recorded in the main scope again.
+    assert {94, 95} <= set(_lines(main))
+    assert not recorder.tracing_lost
+    assert "tracing was turned off" not in capsys.readouterr().err
 
 
-# --- `focustracer run` (the KIO2 path) ---------------------------------------
+@pytest.mark.skipif(sys.version_info >= (3, 12), reason="3.12+ re-arms tracing")
+def test_caught_recursion_error_reports_lost_tracing(tmp_path, capsys):
+    root, recorder = _record(tmp_path, caught_recursion_main,
+                             ["caught_recursion_main", "endless", "twice"])
+    assert recorder.tracing_lost
+    assert ("[!] FocusTracer: tracing was turned off during the run"
+            in capsys.readouterr().err)
+    assert not _scopes(root, "twice")  # not recorded, and the warning says so
+
+
+# A later, different exception ends the run after tracing was lost (3.10/3.11).
+# Only the frames in its traceback may be closed with it; the frames the caught
+# RecursionError left stay open (nothing is invented for them).
+
+def parse_int(text):
+    return int(text)
+
+
+def recursion_then_value_error():
+    try:
+        endless(0)
+    except RecursionError:
+        pass
+    parse_int("abc")
+
+
+def unwind_from(n):
+    if n == 5:
+        try:
+            return unwind_from(n + 1)
+        except RecursionError:
+            raise ValueError("after recursion")
+    return unwind_from(n + 1)
+
+
+def unwind_main():
+    unwind_from(0)
+
+
+def _record_failing(tmp_path, func, targets):
+    out = str(tmp_path / f"{func.__name__}.xml")
+    context = TraceContext(output_file=out, output_format="xml", schema_version="2.3",
+                           detail_level="detailed", target_functions=targets)
+    with pytest.raises(ValueError):
+        with context:
+            func()
+    ok, errors = validate_xml_against_xsd(out)
+    assert ok, errors
+    return ET.parse(out).getroot(), context.recorder
+
+
+@pytest.mark.skipif(sys.version_info >= (3, 12), reason="3.12+ re-arms tracing")
+def test_lost_tracing_later_exception_closes_only_its_traceback_frames(tmp_path, capsys):
+    root, recorder = _record_failing(
+        tmp_path, recursion_then_value_error,
+        ["recursion_then_value_error", "endless", "parse_int"])
+    assert recorder.tracing_lost
+    assert "tracing was turned off" in capsys.readouterr().err
+    main = _scopes(root, "recursion_then_value_error")[0]
+    assert main.findtext("exception/type") == "ValueError"
+    endless_scopes = _scopes(root, "endless")
+    assert len(endless_scopes) == 100
+    # Left open: neither closed with the ValueError nor shown as returned.
+    assert all(s.find("exception") is None for s in endless_scopes)
+    assert all(s.find("return_value") is None for s in endless_scopes)
+    assert not _scopes(root, "parse_int")  # called while tracing was off
+
+
+@pytest.mark.skipif(sys.version_info >= (3, 12), reason="3.12+ re-arms tracing")
+def test_lost_tracing_same_function_closes_the_unwound_levels_only(tmp_path):
+    root, _ = _record_failing(tmp_path, unwind_main, ["unwind_main", "unwind_from"])
+    levels = _scopes(root, "unwind_from")  # outermost first
+    assert len(levels) == 100
+    # unwind_from(0..5) were unwound by the ValueError; the deeper levels were
+    # left by the caught RecursionError while tracing was off and stay open.
+    assert [s.findtext("exception/type") for s in levels[:6]] == ["ValueError"] * 6
+    assert all(s.find("exception") is None for s in levels[6:])
+    assert all(s.find("return_value") is None for s in levels)
+
+
+# --- `focustracer run` (the KIO2 path)---------------------------------------
 
 RECURSION = """
 def countdown_sum(n):
@@ -199,6 +289,26 @@ def countdown_sum(n):
 def main():
     print(countdown_sum(6))
     print(countdown_sum(5))
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+CAUGHT_RECURSION = """
+def countdown_sum(n):
+    if n == 0:
+        return 0
+    return n + countdown_sum(n - 2)
+
+
+def main():
+    try:
+        countdown_sum(5)
+    except RecursionError:
+        print("caught")
+    print(countdown_sum(6))
 
 
 if __name__ == "__main__":
@@ -243,6 +353,27 @@ def test_cli_recursion_error_target_is_recorded_closed_and_validated(tmp_path):
     assert all(s.find("return_value") is None for s in failing)
     for s in failing:
         assert "recorder.py" not in (s.findtext("exception/traceback") or "")
+
+
+def test_cli_caught_recursion_error(tmp_path):
+    proc, out = _run_cli(tmp_path, CAUGHT_RECURSION)
+    assert proc.returncode == 0
+    assert proc.stdout.splitlines()[:2] == ["caught", "12"]
+    assert "[*] XML validation: ok" in proc.stdout
+    root = ET.parse(out).getroot()
+    main = _scopes(root, "main")[0]
+    assert main.find("exception") is None
+    scopes = _scopes(root, "countdown_sum")
+    if sys.version_info >= (3, 12):
+        assert "tracing was turned off" not in proc.stderr
+        assert main.findtext("return_value") == "None"
+        failing = scopes[:100]
+        assert all(s.findtext("exception/type") == "RecursionError" for s in failing)
+        assert all(s.find("return_value") is None for s in failing)
+        # countdown_sum(6) after the except clause is recorded again.
+        assert [s.findtext("return_value") for s in scopes[100:]] == ["12", "6", "2", "0"]
+    else:
+        assert "[!] FocusTracer: tracing was turned off during the run" in proc.stderr
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(

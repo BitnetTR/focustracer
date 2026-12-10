@@ -70,6 +70,13 @@ _NORMAL_EXIT_OPNAMES = frozenset(
     {"RETURN_VALUE", "RETURN_CONST", "YIELD_VALUE", "YIELD_FROM"}
 )
 
+# sys.monitoring tool ids (3.12+) FocusTracer may take while recording, to see
+# handled exceptions. 0-2 and 5 are the conventional debugger / coverage /
+# profiler / optimizer ids; taking one could break a traced program that claims it.
+_MONITORING_TOOL_IDS = (3, 4)
+# Stack frames left free when re-arming tracing after a caught RecursionError.
+_RECOVERY_HEADROOM = 50
+
 # Directory of the loaded ``focustracer`` package (``.../focustracer``), with a
 # trailing separator, normalised for prefix comparison.
 _PACKAGE_DIR_PREFIX = os.path.normcase(
@@ -174,6 +181,11 @@ class TraceRecorder:
         # Calls not recorded because the thread's recorded stack was already
         # deeper than ``max_depth`` (reported once in ``stop``).
         self.depth_limited_calls = 0
+        # Set when the trace function was found turned off while recording and not
+        # re-armed (e.g. CPython after a RecursionError inside it, or the program
+        # calling sys.settrace(None)); reported in ``stop``.
+        self.tracing_lost = False
+        self._monitoring_tool_id: Optional[int] = None
         self._normal_exit_offsets: dict[Any, frozenset[int]] = {}
 
         self.output_file = output_file or self._default_output_path()
@@ -624,7 +636,7 @@ class TraceRecorder:
         except Exception:
             return None
 
-    def close_open_frames(self, exc_type, exc_value, exc_tb) -> int:
+    def close_open_frames(self, exc_type, exc_value, exc_tb, keep: int = 0) -> int:
         """Close the current thread's still-open recorded frames with ``exc_value``.
 
         Used when recording stops because an exception ends the traced block
@@ -632,11 +644,14 @@ class TraceRecorder:
         overflowed the trace function itself, after which CPython disables
         tracing and no further exception/return events arrive. One
         ``exception`` event is synthesized per open frame whose call was
-        recorded, innermost first, carrying the real exception. The line is
-        taken from the traceback entry of that frame, else the frame's last
-        recorded line. These events are synthesized at exit (not delivered by
+        recorded and that appears in ``exc_tb``, innermost first, carrying the
+        real exception; frames not in the traceback were not unwound by it and
+        stay open (no event is invented for them). The line is taken from the
+        traceback entry of that frame. These events are synthesized at exit (not delivered by
         the interpreter); their traceback text leaves out FocusTracer's own
-        frames. Returns the number of frames closed.
+        frames. The ``keep`` outermost frames stay open (used when tracing is
+        re-armed in a frame that caught the exception). Returns the number of
+        frames closed.
         """
         if exc_type is None:
             return 0
@@ -658,11 +673,16 @@ class TraceRecorder:
             exc_name = getattr(exc_type, "__name__", str(exc_type))
             exc_text = str(exc_value)
             closed = 0
-            for position in range(len(state.frames) - 1, -1, -1):
+            for position in range(len(state.frames) - 1, keep - 1, -1):
                 record = state.frames[position]
+                state.prev_locals.pop(f"{thread_id}:{self._qualified_name(record.frame)}", None)
                 if not record.call_recorded:
                     continue
                 key = id(record.frame)
+                if key not in tb_entries:
+                    # Not unwound by this exception (e.g. left by an earlier one
+                    # while tracing was off): stays open, never closed with it.
+                    continue
                 line = tb_lines.get(key, record.last_line)
                 entry = tb_entries.get(key)
                 try:
@@ -694,11 +714,95 @@ class TraceRecorder:
                 self.events.append(event_data)
                 closed += 1
 
-            state.frames.clear()
-            state.stack.clear()
-            state.active_frames = 0
-            self._thread_states.pop(thread_id, None)
+            del state.frames[keep:]
+            del state.stack[keep:]
+            state.active_frames = keep
+            if keep == 0:
+                self._thread_states.pop(thread_id, None)
             return closed
+
+    def _start_exception_monitoring(self) -> None:
+        """3.12+: watch handled exceptions, to re-arm tracing CPython turned off."""
+        monitoring = getattr(sys, "monitoring", None)
+        if monitoring is None:
+            return
+        for tool_id in _MONITORING_TOOL_IDS:
+            if monitoring.get_tool(tool_id) is not None:
+                continue
+            try:
+                monitoring.use_tool_id(tool_id, "focustracer")
+            except ValueError:
+                continue
+            self._monitoring_tool_id = tool_id
+            try:
+                event = monitoring.events.EXCEPTION_HANDLED
+                monitoring.register_callback(tool_id, event, self._on_exception_handled)
+                monitoring.set_events(tool_id, event)
+            except Exception:
+                self._stop_exception_monitoring()
+            return
+
+    def _stop_exception_monitoring(self) -> None:
+        tool_id = self._monitoring_tool_id
+        if tool_id is None:
+            return
+        self._monitoring_tool_id = None
+        monitoring = sys.monitoring
+        monitoring.set_events(tool_id, 0)
+        monitoring.register_callback(tool_id, monitoring.events.EXCEPTION_HANDLED, None)
+        monitoring.free_tool_id(tool_id)
+
+    def _on_exception_handled(self, code, instruction_offset, exception):
+        # Cheap path. Only the RecursionError that made CPython turn tracing off
+        # re-arms it; a trace removed any other way (e.g. sys.settrace(None) by
+        # the program) stays off and is reported in stop().
+        if (
+            sys.gettrace() is not None
+            or not self.enabled
+            or not isinstance(exception, RecursionError)
+        ):
+            return None
+        try:
+            self._recover_tracing(sys._getframe(1), exception)
+        except Exception:
+            pass  # best effort: an unrecovered loss is reported in stop()
+        return None
+
+    def _recover_tracing(self, frame, exception) -> None:
+        """Re-arm tracing that CPython turned off, in ``frame`` handling ``exception``.
+
+        The recorded frames no longer on ``frame``'s stack were unwound by
+        ``exception`` (they must appear in its traceback, else nothing is done):
+        they are closed with it as in ``close_open_frames``. Tracing then resumes
+        in this thread, in the recorded frames still running and in new calls.
+        """
+        with self._lock:
+            state = self._thread_states.get(threading.get_ident())
+            if state is None or not state.frames:
+                return
+            live: set[int] = set()
+            current = frame
+            while current is not None:
+                live.add(id(current))
+                current = current.f_back
+            if len(live) + _RECOVERY_HEADROOM > sys.getrecursionlimit():
+                return
+            keep = 0
+            while keep < len(state.frames) and id(state.frames[keep].frame) in live:
+                keep += 1
+            in_traceback: set[int] = set()
+            tb = exception.__traceback__
+            while tb is not None:
+                in_traceback.add(id(tb.tb_frame))
+                tb = tb.tb_next
+            if any(id(record.frame) not in in_traceback for record in state.frames[keep:]):
+                return
+            running = state.frames[:keep]
+            if keep < len(state.frames):
+                self.close_open_frames(type(exception), exception, exception.__traceback__, keep)
+            sys.settrace(self._dispatch_trace)
+            for record in running:
+                record.frame.f_trace = self._trace_active
 
     def start(self):
         if self.enabled:
@@ -708,10 +812,14 @@ class TraceRecorder:
         self.metadata["start_time"] = datetime.now().astimezone().isoformat()
         sys.settrace(self._dispatch_trace)
         threading.settrace(self._dispatch_trace)
+        self._start_exception_monitoring()
 
     def stop(self):
         if not self.enabled:
             return
+        if sys.gettrace() is None:
+            self.tracing_lost = True
+        self._stop_exception_monitoring()
         sys.settrace(None)
         threading.settrace(None)
         self.enabled = False
@@ -721,6 +829,12 @@ class TraceRecorder:
             print(
                 f"[!] FocusTracer: {self.depth_limited_calls} call(s) deeper than "
                 f"max_depth={self.max_depth} were not recorded.",
+                file=sys.stderr,
+            )
+        if self.tracing_lost:
+            print(
+                "[!] FocusTracer: tracing was turned off during the run; events after "
+                "that point were not recorded.",
                 file=sys.stderr,
             )
 
@@ -747,6 +861,8 @@ class TraceRecorder:
                 self._forced_threads[thread_id] = remaining
             else:
                 self._forced_threads.pop(thread_id, None)
+            if sys.gettrace() is None:
+                self.tracing_lost = True
             sys.settrace(previous_trace if previous_trace is not None else self._dispatch_trace)
             if started_here:
                 self.stop()
@@ -932,7 +1048,14 @@ class TraceRecorder:
             if event["type"] == "call" and same_scope:
                 depth += 1
             elif closes and same_scope:
-                if depth == 0:
+                if depth == 0 or (
+                    event.get("_closes_frame")
+                    and event.get("depth") == start_event.get("depth", 0) + 1
+                ):
+                    # An exception synthesized at exit closes exactly the frame
+                    # at its own depth (frame events carry the stack size with
+                    # the frame, the call event the size before it); a nested
+                    # call of the same function left open stays open.
                     return inner_events, index, own
                 depth -= 1
             elif same_scope and depth == 0:
