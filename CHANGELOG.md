@@ -1,5 +1,54 @@
 # Changelog
 
+## [1.10.0] — 2026-12-10 — kayıt güvenilirliği: derin özyineleme, çökme yolu, derin trace yazımı
+
+1.9.0'dan bu yana commit mesajlarında v1.9.1–v1.9.41 olarak geçen değişiklikleri
+toplar. `pyproject.toml` sürümü bu aralıkta güncellenmemişti; bu sürüm ilk
+etiketli (tag) 1.9 sonrası sürümdür. Trace formatı değişmedi (TraceSchema 2.3);
+CLI bayrakları ve varsayılanlar (`max_depth=100`) aynı.
+
+### Fixed
+- **`max_depth` aşıldığında kayıt kaybı** (v1.9.3): sınırın ötesindeki çağrılar
+  kaydedilmiyor ama sınırın içindeki return/exception event'leri artık doğru
+  yazılıyor.
+- **Yakalanmamış `RecursionError` ile biten programlar** (v1.9.3): kaydedilmiş açık
+  scope'lar `close_open_frames()` ile programı sonlandıran exception ile kapatılır;
+  XML doğrulaması ve patch geri alma program çökse de yapılır.
+- **Yakalanan exception'larda scope'un erken kapanması** (v1.9.3) ve reverse
+  execution'da exception işleme.
+- **Tracing kapandıktan sonra scope kapatma** (v1.9.4): yalnızca sonlandıran
+  exception'ın traceback'inde gerçekten bulunan frame'ler kapatılır; traceback'te
+  olmayan scope'lar açık kalır (tahmini kapanış üretilmez).
+- **Özyinelemeli scope ağacında kapanış eşleşmesi** (v1.9.4): sentetik kapanış
+  event'leri kendi frame derinlikleriyle eşleştirilir.
+- **Derin kayıtların XML'e yazılması** (v1.9.41): `save_to_xml` dönüşüm sırasında
+  özyineleme sınırını geçici olarak yükseltip geri alır; `--max-depth` ≥ ~500
+  olan kayıtlar artık yazılabiliyor. Normal trace'lerin çıktısı byte düzeyinde aynı.
+- `replay` def-use: bir değişkeni tanımlayan satır olarak önceki moment
+  raporlanır (v1.9.1).
+
+### Added
+- **Python 3.12+: yakalanan `RecursionError` sonrası kaydın sürmesi** (v1.9.4):
+  CPython taşmada tracing'i kapatır; `sys.monitoring` `EXCEPTION_HANDLED` ile
+  tracing yeniden açılır (tool id 3 veya 4; ikisi de doluysa kurtarma yapılmaz).
+- **Uyarı**: kayıt sırasında tracing kapanmışsa (ör. 3.10/3.11'de yakalanan
+  `RecursionError` ya da programın `sys.settrace(None)` çağırması) stderr'e
+  `[!] FocusTracer: tracing was turned off during the run; events after that
+  point were not recorded.` yazılır ve `tracing_lost` işaretlenir.
+- `docs/installation.md`, `docs/cli.md`, `docs/architecture.md` ve diğer
+  dokümanlar; lisans Apache-2.0 olarak düzeltildi (v1.9.2).
+- `docs/tech-debt.md`: bilinen sınırlar (TD-1 XSD doğrulayıcısının 256 seviye
+  sınırı, TD-2 loader özyinelemesi ~495 seviye, TD-3 derin trace maliyeti).
+- Testler: recorder açıkları, çökme yolu ve derin kayıt için regresyon testleri
+  (`tests/test_recorder_gaps.py`, `tests/test_recorder_gaps_more.py`,
+  `tests/test_cli_crash_path.py`).
+
+### Known limitations
+- 3.10/3.11'de yakalanan `RecursionError` sonrası kayıt kurtarılamaz; yalnızca
+  uyarı verilir.
+- `--max-depth` ≥ ~250 olan trace'ler yazılır ama XSD doğrulaması lxml'in 256
+  seviye sınırı yüzünden başarısız olur (TD-1).
+
 ## [1.9.0] — 2026-08-19 — trace **set** curation + yan yana replay (FR-KIO2-03 / FR-KIO2-02)
 
 1.8.0 alignment motorunu getirdi ama iki eksik kaldı: (1) `AlignedPair` sadece
