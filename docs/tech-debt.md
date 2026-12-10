@@ -86,3 +86,24 @@ Open decisions for the maintainer:
 - **Time.** `_build_scope_tree` / `_collect_scope_events` take time quadratic in nesting depth.
 - **File size.** The pretty-printed XML grows quadratically with depth: about 35 MB at depth 1000, and 857 MB in a depth-5000 probe.
 - **Concurrent saves.** `save_to_xml` raises the recursion limit while converting and restores it afterwards. If two recorders save on different threads at the same time, the limit can stay raised.
+
+## TD-4: `--at-exception` picks the deepest exception, not the one that ended the program
+
+**Status:** open. Recorded 2026-12-10, found while checking KIO2 against v1.10.0.
+
+- `core/slicer.py` `_find_exception_criterion` takes the exception of the deepest frame; on equal depth, the later frame.
+- A program that catches a `RecursionError` and later fails with another exception is localised at the caught recursion.
+  - Probe, Python 3.12: the program catches the recursion in `down`, then `parse("x")` raises an uncaught `ValueError`. KIO2 reports `down` line 2, not `parse`.
+- This rule is not new. Since 1.10.0, Python 3.12 records the caught `RecursionError` (the `sys.monitoring` recovery), so its frames, about 100 levels deep, now win.
+- Related existing behaviour: a caught exception in a program that then ends normally is also localised (`DONE`, not "clean"). This happens on 3.11 and 3.12.
+- Proposed fix (not implemented): prefer the exception that ended the program, the one still open in the outermost recorded frame. Fall back to the deepest frame only when there is none. This changes the slicer criterion, so the KIO2 scenario outcomes must be rechecked.
+
+## TD-5: KIO2 does not report lost tracing (fix belongs in KIO2)
+
+**Status:** open. Recorded 2026-12-10.
+
+- On Python 3.10/3.11, lines after a caught `RecursionError` are not recorded. FocusTracer prints `[!] FocusTracer: tracing was turned off during the run; ...` to stderr.
+- A later uncaught exception closes the frames in its traceback at their last recorded line. Probe: KIO2 reports `main` line 7 (`down(0)`), while the real failure is at line 10.
+- KIO2's runner keeps only the last stderr line, and only uses it when the trace holds no exception. The warning is therefore never shown and the result keeps full confidence.
+- Checked: the warning does not change any KIO2 result. When the program fails, its traceback is still the last part of stderr.
+- Proposed fix (not implemented, in KIO2): when stderr contains the warning, add a note to the result and lower its confidence.
